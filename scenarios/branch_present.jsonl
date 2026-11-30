@@ -1,0 +1,3 @@
+{"timestamp": "2026-11-30T09:00:00.000Z", "gitBranch": "feature/ZC-123-fix-login", "type": "user", "message": {"role": "user", "content": "Let's fix the login redirect bug on ZC-123"}}
+{"timestamp": "2026-11-30T09:02:00.000Z", "gitBranch": "feature/ZC-123-fix-login", "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "I'll look at the login handler's redirect logic."}]}}
+{"timestamp": "2026-11-30T09:05:00.000Z", "gitBranch": "feature/ZC-123-fix-login", "type": "user", "message": {"role": "user", "content": "Looks good, ship it"}}

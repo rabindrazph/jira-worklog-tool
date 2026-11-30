@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the pure logic in jira_worklog.py (no network/subprocess calls)."""
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 
 import jira_worklog as m
@@ -25,6 +26,47 @@ class TicketFromBranch(unittest.TestCase):
 
     def test_known_keys_rejects_unknown_project(self):
         self.assertIsNone(m.ticket_from_branch("release-FOO-123-hotfix", known_keys={"ZC"}))
+
+
+class ResolveTicket(unittest.TestCase):
+    def test_branch_wins_over_fallback(self):
+        ticket, via_fallback = m.resolve_ticket(("ZC-1-fix",), None, "ZC-999")
+        self.assertEqual(ticket, "ZC-1")
+        self.assertFalse(via_fallback)
+
+    def test_prior_branch_wins_over_fallback(self):
+        # cur has no branch, prev does -- existing stickiness still beats fallback
+        ticket, via_fallback = m.resolve_ticket((None, "ZC-1-fix"), None, "ZC-999")
+        self.assertEqual(ticket, "ZC-1")
+        self.assertFalse(via_fallback)
+
+    def test_falls_back_when_no_branch_resolves(self):
+        ticket, via_fallback = m.resolve_ticket((None, "main"), None, "ZC-999")
+        self.assertEqual(ticket, "ZC-999")
+        self.assertTrue(via_fallback)
+
+    def test_no_fallback_configured_stays_unmatched(self):
+        ticket, via_fallback = m.resolve_ticket((None, "main"), None, None)
+        self.assertIsNone(ticket)
+        self.assertFalse(via_fallback)
+
+
+class GetSingleOpenAssignedTicket(unittest.TestCase):
+    def test_exactly_one_issue_returns_its_key(self):
+        with unittest.mock.patch.object(m, "jql_search", return_value=[{"key": "ZC-42"}]):
+            self.assertEqual(m.get_single_open_assigned_ticket("https://x", "auth"), "ZC-42")
+
+    def test_zero_issues_returns_none(self):
+        with unittest.mock.patch.object(m, "jql_search", return_value=[]):
+            self.assertIsNone(m.get_single_open_assigned_ticket("https://x", "auth"))
+
+    def test_multiple_issues_ambiguous_returns_none(self):
+        with unittest.mock.patch.object(m, "jql_search", return_value=[{"key": "ZC-1"}, {"key": "ZC-2"}]):
+            self.assertIsNone(m.get_single_open_assigned_ticket("https://x", "auth"))
+
+    def test_search_failure_returns_none(self):
+        with unittest.mock.patch.object(m, "jql_search", return_value=None):
+            self.assertIsNone(m.get_single_open_assigned_ticket("https://x", "auth"))
 
 
 class LocalDate(unittest.TestCase):
@@ -94,6 +136,25 @@ class ProcessSession(unittest.TestCase):
         self.assertEqual(intervals, [])
         self.assertGreater(stats["unmatched_minutes"], 0)
 
+    def test_falls_back_to_single_open_ticket_when_branch_missing(self):
+        events = [
+            self.mkevent("2026-11-24T09:00:00", "main"),
+            self.mkevent("2026-11-24T09:05:00", "main"),
+        ]
+        intervals, _, stats = m.process_session(
+            events, None, timedelta(minutes=10), timedelta(minutes=5), fallback_ticket="ZC-999",
+        )
+        self.assertEqual(stats["unmatched_minutes"], 0)
+        self.assertTrue(all(iv["ticket"] == "ZC-999" and iv["via_fallback"] for iv in intervals))
+
+    def test_branch_still_wins_when_fallback_configured(self):
+        events = [self.mkevent("2026-11-24T09:00:00", "ZC-1-fix")]
+        intervals, _, _ = m.process_session(
+            events, None, timedelta(minutes=10), timedelta(minutes=5), fallback_ticket="ZC-999",
+        )
+        self.assertEqual(intervals[0]["ticket"], "ZC-1")
+        self.assertFalse(intervals[0]["via_fallback"])
+
 
 class Aggregate(unittest.TestCase):
     def test_sums_minutes_across_sessions_same_day(self):
@@ -105,6 +166,14 @@ class Aggregate(unittest.TestCase):
         entry = agg[("ZC-1", "2026-11-24")]
         self.assertEqual(entry["minutes"], 30.0)
         self.assertEqual(entry["sessions"], {"s1", "s2"})
+
+    def test_via_fallback_is_ored_across_intervals(self):
+        intervals = [
+            {"ticket": "ZC-1", "day": "2026-11-24", "minutes": 10.0, "prompts": [], "ts": ts("2026-11-24T09:00:00"), "via_fallback": False},
+            {"ticket": "ZC-1", "day": "2026-11-24", "minutes": 20.0, "prompts": [], "ts": ts("2026-11-24T10:00:00"), "via_fallback": True},
+        ]
+        agg = m.aggregate(intervals)
+        self.assertTrue(agg[("ZC-1", "2026-11-24")]["via_fallback"])
 
     def test_separate_days_stay_separate(self):
         intervals = [

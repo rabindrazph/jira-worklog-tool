@@ -33,7 +33,7 @@ There is no linter or build process in this repo. `fcntl` makes the script POSIX
 The script reads/writes state under `CONFIG_DIR` (a constant near the top of `jira_worklog.py`), not in this repo:
 
 - `credentials.json` — `{base_url, email, api_token}` for Jira Basic Auth (required; validated by `validate_credentials()`), plus optional `anthropic_api_key` + `anthropic_base_url` used to authenticate the `claude -p` comment-summarizer subprocess headlessly. These are exported as `ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_BASE_URL` (bearer-token auth through this org's internal AI gateway, not the public Anthropic API's `ANTHROPIC_API_KEY`/x-api-key), combined with `--bare` so the subprocess never falls back to OAuth/keychain login. Without `anthropic_api_key`, comments fall back to raw session notes.
-- `config.json` — `{enabled_projects: [...], gap_cap_minutes, min_floor_minutes, daily_cap_hours}`. Required; validated by `validate_config()`.
+- `config.json` — `{enabled_projects: [...], gap_cap_minutes, min_floor_minutes, daily_cap_hours, fallback_to_single_open_ticket}`. Required; validated by `validate_config()`. `fallback_to_single_open_ticket` (optional, default `false`) opts into the Tier-2 ticket fallback described in Architecture stage 4 below.
 - `state.json` — `{sessions: {...}, bootstrapped_projects: [...], daily_submitted_minutes: {...}, project_keys_cache: {...}}`. Created automatically, written atomically (temp file + `os.replace`).
 - `run.lock` — advisory lock (`fcntl.flock`) held for the duration of a run; a concurrent invocation exits immediately instead of racing.
 
@@ -57,7 +57,9 @@ The pipeline, driven by `main()`, runs in distinct stages — most bugs will inv
 
 3. **Event extraction** (`load_session_events`): Parses each JSONL transcript line into `{ts, branch (gitBranch field), role, text}`. Text is pulled from user turns (plain string content) or assistant turns (joined text blocks).
 
-4. **Ticket inference** (`ticket_from_branch`): Jira ticket key (`TICKET_RE`) is extracted from the session's recorded git branch name — this is the *only* signal tying a session to a ticket. The extracted project prefix is cross-checked against `known_keys` (real Jira project keys, fetched by `get_known_project_keys()` and cached 24h in `state["project_keys_cache"]`) when available. Sessions with no ticket key, or a key whose project prefix isn't real, contribute to `unmatched_minutes` and are never billed.
+4. **Ticket inference** (`ticket_from_branch` / `resolve_ticket`): Jira ticket key (`TICKET_RE`) is extracted from the session's recorded git branch name — this is the primary (Tier 1) signal tying a session to a ticket, and it always wins, including the existing stickiness where a branch-less event still inherits the *previous* event's branch within the same gap (`resolve_ticket` tries `cur` then `prev` before ever considering fallback). The extracted project prefix is cross-checked against `known_keys` (real Jira project keys, fetched by `get_known_project_keys()` and cached 24h in `state["project_keys_cache"]`) when available.
+   Only when no branch resolves at all, and `config.json`'s `fallback_to_single_open_ticket` is `true`, does Tier 2 kick in: `get_single_open_assigned_ticket()` JQL-searches `assignee = currentUser() AND status in ("In Progress", "To Do")` (`FALLBACK_STATUSES`) fresh every run — deliberately *not* cached like `project_keys_cache`, since status transitions are exactly the signal it depends on. It's used only when **exactly one** such ticket exists; zero or multiple hits means no fallback this run, logged and left unmatched — same "never guess" principle as the calendar add-on's Tier-2/3 sprint resolution. Intervals attributed this way carry `via_fallback=True`, which `aggregate()` ORs across merged intervals and `main()` records as `source=fallback` vs `source=branch` in `logs/<TICKET>/activity.log`.
+   Sessions with no ticket key at either tier, or a key whose project prefix isn't real, contribute to `unmatched_minutes` and are never billed.
 
 5. **Interval processing** (`process_session`): Converts consecutive event timestamps into billable minutes. Each gap is capped at `gap_cap_minutes` (caller idle time isn't billed beyond that) and a session's first interval gets a `min_floor_minutes` floor. Resumable: picks up from `state["sessions"][key]` (`logged_until`) so repeat runs don't double-bill, using the last-seen event as an anchor for the next gap calculation. Day bucketing uses `local_date()` (local timezone), matching the local-time conversion `submit_worklog` does when posting to Jira.
 
@@ -72,9 +74,10 @@ The pipeline, driven by `main()`, runs in distinct stages — most bugs will inv
 ## Key invariants to preserve
 
 - State advancement is per-`session_key` (`"<project>:<session_id>"`), not global — a failure on one ticket/session must not block state progress on unrelated sessions.
-- Minutes are only ever billed when a git branch resolves to a *real* ticket key; there's no fallback ticket.
+- Minutes are only ever billed when a git branch resolves to a *real* ticket key, **or**, with `fallback_to_single_open_ticket` explicitly enabled, when exactly one of your own tickets is In Progress/To Do — never by guessing between multiple candidates (branch or fallback). By default (flag unset) there is still no fallback ticket at all.
+- Branch resolution (including its prev-event stickiness) must always be tried, and must always win, before the Tier-2 fallback is ever consulted — `resolve_ticket()` encodes this ordering; don't call `get_single_open_assigned_ticket()` or use its result ahead of `ticket_from_branch`.
 - `save_state()` must stay atomic (temp file + rename) — don't reintroduce a direct `write_text()` on `STATE_FILE`.
-- `--dry-run` must never call `submit_worklog`/`void_worklog`/`save_state` — it should be safe to run repeatedly with zero side effects (the real project-key fetch is the one exception, since it's a read-only GET).
+- `--dry-run` must never call `submit_worklog`/`void_worklog`/`save_state` — it should be safe to run repeatedly with zero side effects (the project-key fetch and the Tier-2 open-ticket fetch are the exceptions, since both are read-only GETs).
 - The script must remain dependency-free (stdlib only) since it runs from cron without a virtualenv.
 
 ## Calendar add-on architecture (`jira_calendar_worklog.py`)

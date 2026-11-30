@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -45,6 +46,7 @@ ROUND_TO_MINUTES = 5
 MAX_PROMPT_CHARS = 140
 PROJECT_KEYS_CACHE_TTL = timedelta(hours=24)
 DAILY_TOTALS_RETENTION_DAYS = 14
+FALLBACK_STATUSES = ("In Progress", "To Do")
 
 REDACTION_PATTERNS = [
     (re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._-]{10,}'), "Bearer [REDACTED]"),
@@ -138,6 +140,9 @@ def validate_config(cfg: dict) -> None:
         if key in cfg and not isinstance(cfg[key], (int, float)):
             log(f"ERROR: config.json '{key}' must be a number")
             sys.exit(1)
+    if "fallback_to_single_open_ticket" in cfg and not isinstance(cfg["fallback_to_single_open_ticket"], bool):
+        log("ERROR: config.json 'fallback_to_single_open_ticket' must be true/false")
+        sys.exit(1)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -231,6 +236,19 @@ def ticket_from_branch(branch: str | None, known_keys: set[str] | None = None) -
     return ticket
 
 
+def resolve_ticket(branches: tuple[str | None, ...], known_keys: set[str] | None,
+                    fallback_ticket: str | None) -> tuple[str | None, bool]:
+    """Try each branch in order (branch is always authoritative, including
+    looking backward at a prior event's branch); only when none of them
+    resolve does fallback_ticket get used. Returns (ticket, via_fallback) so
+    callers can tag fallback-attributed entries distinctly in logs."""
+    for branch in branches:
+        ticket = ticket_from_branch(branch, known_keys)
+        if ticket:
+            return ticket, False
+    return fallback_ticket, bool(fallback_ticket)
+
+
 def fetch_project_keys(base_url: str, auth_header: str) -> set[str] | None:
     url = f"{base_url}/rest/api/3/project"
     req = urllib.request.Request(url, method="GET")
@@ -269,6 +287,41 @@ def get_known_project_keys(base_url: str, auth_header: str, state: dict) -> set[
     return keys
 
 
+def jql_search(base_url: str, auth_header: str, jql: str) -> list[dict] | None:
+    url = f"{base_url}/rest/api/3/search/jql?{urllib.parse.urlencode({'jql': jql, 'fields': 'key', 'maxResults': 50})}"
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Authorization", auth_header)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        log(f"WARN: Jira JQL search rejected ({e.code} {e.read().decode(errors='replace')}): {jql}")
+        return None
+    except (urllib.error.URLError, json.JSONDecodeError) as e:
+        log(f"WARN: Jira JQL search failed ({e}): {jql}")
+        return None
+    return data.get("issues", [])
+
+
+def get_single_open_assigned_ticket(base_url: str, auth_header: str) -> str | None:
+    """Caller's own open tickets (In Progress + To Do), fetched fresh every
+    run -- unlike project_keys_cache, status is exactly what this depends
+    on, so it's never cached. Returns a ticket key only when exactly one
+    such ticket exists; None on zero, >1, or a failed lookup. The fallback
+    must never guess between candidates."""
+    statuses = ", ".join(f'"{s}"' for s in FALLBACK_STATUSES)
+    issues = jql_search(base_url, auth_header, f"assignee = currentUser() AND status in ({statuses})")
+    if issues is None:
+        log("WARN: could not fetch your open tickets; branch-less sessions stay unmatched this run")
+        return None
+    if len(issues) == 1:
+        return issues[0]["key"]
+    if issues:
+        keys = ", ".join(i["key"] for i in issues)
+        log(f"INFO: {len(issues)} open tickets assigned to you ({keys}); ambiguous, fallback skipped this run")
+    return None
+
+
 def redact_sensitive(text: str) -> str:
     """Strip common credential/secret shapes before text leaves the machine
     via the summarizer subprocess call. Not exhaustive — covers accidental
@@ -302,7 +355,8 @@ def local_date(ts: datetime) -> str:
 
 def process_session(events: list[dict], logged_until: datetime | None,
                      gap_cap: timedelta, min_floor: timedelta,
-                     known_keys: set[str] | None = None) -> tuple[list[dict], datetime | None, dict]:
+                     known_keys: set[str] | None = None,
+                     fallback_ticket: str | None = None) -> tuple[list[dict], datetime | None, dict]:
     """
     Returns (intervals, new_logged_until, stats) where intervals is a list of
     {ticket, day, minutes, prompt_texts} and stats has unmatched_minutes count.
@@ -326,13 +380,13 @@ def process_session(events: list[dict], logged_until: datetime | None,
 
     if anchor is None:
         first = sequence[0]
-        ticket = ticket_from_branch(first["branch"], known_keys)
+        ticket, via_fallback = resolve_ticket((first["branch"],), known_keys, fallback_ticket)
         minutes = min_floor.total_seconds() / 60
         if ticket:
             intervals.append({
                 "ticket": ticket, "day": local_date(first["ts"]),
                 "minutes": minutes, "prompts": [first["text"]] if first["text"] else [],
-                "ts": first["ts"],
+                "ts": first["ts"], "via_fallback": via_fallback,
             })
         else:
             unmatched_minutes += minutes
@@ -344,11 +398,14 @@ def process_session(events: list[dict], logged_until: datetime | None,
         minutes = max(active.total_seconds() / 60, 0.0)
         if minutes <= 0:
             continue
-        ticket = ticket_from_branch(cur["branch"], known_keys) or ticket_from_branch(prev["branch"], known_keys)
+        ticket, via_fallback = resolve_ticket((cur["branch"], prev["branch"]), known_keys, fallback_ticket)
         day = local_date(cur["ts"])
         prompts = [t for t in (cur["text"],) if t]
         if ticket:
-            intervals.append({"ticket": ticket, "day": day, "minutes": minutes, "prompts": prompts, "ts": prev["ts"]})
+            intervals.append({
+                "ticket": ticket, "day": day, "minutes": minutes, "prompts": prompts,
+                "ts": prev["ts"], "via_fallback": via_fallback,
+            })
         else:
             unmatched_minutes += minutes
 
@@ -363,12 +420,13 @@ def aggregate(intervals: list[dict]) -> dict[tuple[str, str], dict]:
         if key not in agg:
             agg[key] = {
                 "ticket": iv["ticket"], "day": iv["day"], "minutes": 0.0,
-                "prompts": [], "sessions": set(), "started": iv["ts"],
+                "prompts": [], "sessions": set(), "started": iv["ts"], "via_fallback": False,
             }
         entry = agg[key]
         entry["minutes"] += iv["minutes"]
         entry["prompts"].extend(iv["prompts"])
         entry["started"] = min(entry["started"], iv["ts"])
+        entry["via_fallback"] = entry["via_fallback"] or iv.get("via_fallback", False)
         if "session_key" in iv:
             entry["sessions"].add(iv["session_key"])
     return agg
@@ -555,6 +613,12 @@ def main(args: argparse.Namespace) -> int:
 
     known_keys = get_known_project_keys(base_url, auth_header, state)
 
+    fallback_ticket = None
+    if cfg.get("fallback_to_single_open_ticket", False):
+        fallback_ticket = get_single_open_assigned_ticket(base_url, auth_header)
+        if fallback_ticket:
+            log(f"Branch-less sessions this run fall back to {fallback_ticket} (your only open ticket)")
+
     gap_cap = timedelta(minutes=cfg.get("gap_cap_minutes", 10))
     min_floor = timedelta(minutes=cfg.get("min_floor_minutes", 5))
     daily_cap_hours = cfg.get("daily_cap_hours", 7)
@@ -611,7 +675,9 @@ def main(args: argparse.Namespace) -> int:
                 log(f"Bootstrapped {state_key} (no retroactive logging)")
                 continue
 
-            intervals, new_logged_until, stats = process_session(events, prev_logged, gap_cap, min_floor, known_keys)
+            intervals, new_logged_until, stats = process_session(
+                events, prev_logged, gap_cap, min_floor, known_keys, fallback_ticket,
+            )
             vlog(f"{state_key}: {len(intervals)} interval(s), unmatched={stats['unmatched_minutes']:.1f}m")
             total_unmatched_minutes += stats["unmatched_minutes"]
             for iv in intervals:
@@ -655,19 +721,21 @@ def main(args: argparse.Namespace) -> int:
     dropped = 0
     blocked_sessions: set[str] = set()
     for e in entries:
+        source = "fallback" if e.get("via_fallback") else "branch"
         if e["minutes"] <= 0:
             dropped += 1
             if args.dry_run:
                 log(f"[DRY RUN] Would drop {e['ticket']} ({e['day']}): no room left under daily cap")
             else:
-                log_ticket(e["ticket"], f"day={e['day']} status=dropped_cap (no room left under daily cap)")
+                log_ticket(e["ticket"], f"day={e['day']} status=dropped_cap source={source} (no room left under daily cap)")
             for sk in e["sessions"]:
                 remaining_per_session[sk] -= 1
         else:
             seconds = round_minutes(e["minutes"]) * 60
             comment = build_comment(e["ticket"], e["prompts"], anthropic_api_key, anthropic_base_url)
             if args.dry_run:
-                log(f"[DRY RUN] Would log {seconds // 60}m on {e['ticket']} ({e['day']}): {comment}")
+                tag = " [fallback]" if e.get("via_fallback") else ""
+                log(f"[DRY RUN] Would log {seconds // 60}m on {e['ticket']} ({e['day']}){tag}: {comment}")
                 submitted += 1
                 continue
             worklog_id = submit_worklog(base_url, auth_header, e["ticket"], e["started"], seconds, comment)
@@ -676,13 +744,14 @@ def main(args: argparse.Namespace) -> int:
                 log(f"Logged {seconds // 60}m on {e['ticket']} ({e['day']}) [worklog {worklog_id}]")
                 log_ticket(
                     e["ticket"],
-                    f"day={e['day']} minutes={seconds // 60} status=submitted worklog_id={worklog_id} comment={comment!r}",
+                    f"day={e['day']} minutes={seconds // 60} status=submitted worklog_id={worklog_id} "
+                    f"source={source} comment={comment!r}",
                 )
                 state["daily_submitted_minutes"][e["day"]] = state["daily_submitted_minutes"].get(e["day"], 0.0) + seconds / 60
             else:
                 failed += 1
                 blocked_sessions.update(e["sessions"])
-                log_ticket(e["ticket"], f"day={e['day']} minutes={seconds // 60} status=failed comment={comment!r}")
+                log_ticket(e["ticket"], f"day={e['day']} minutes={seconds // 60} status=failed source={source} comment={comment!r}")
             for sk in e["sessions"]:
                 remaining_per_session[sk] -= 1
 
