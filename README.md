@@ -73,6 +73,31 @@ chmod 700 <CONFIG_DIR>
 chmod 600 <CONFIG_DIR>/credentials.json
 ```
 
+**Optional: email alerts on failure.** Since this runs unattended from cron, a broken `claude` binary, an expired Jira token, or any other crash fails silently unless you check Jira or the logs yourself. Add an `alert_email` block to `credentials.json` to get an email whenever a run crashes, aborts at startup, or any worklog submission fails:
+```json
+{
+  "base_url": "...", "email": "...", "api_token": "...",
+  "alert_email": {
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "smtp_user": "you@gmail.com",
+    "smtp_password": "an-app-password-not-your-real-password",
+    "from_addr": "you@gmail.com",
+    "to_addr": "you@gmail.com"
+  }
+}
+```
+`smtp_host`, `from_addr`, and `to_addr` are required; `smtp_port` defaults to `587`, `smtp_starttls` defaults to `true`, and `smtp_user`/`smtp_password` are optional (omit both for an SMTP relay that doesn't require auth). Leave out `alert_email` entirely to disable alerting — it's opt-in. A broken alert channel only logs a `WARN` and never masks the real failure. `jira_calendar_worklog.py` reuses the same block.
+
+**Optional: Slack notification on every run (success or failure), instead of (or alongside) email.** Add `slack_webhook_url` to `credentials.json`:
+```json
+{
+  "base_url": "...", "email": "...", "api_token": "...",
+  "slack_webhook_url": "https://hooks.slack.com/services/..."
+}
+```
+Create the webhook under your Slack workspace's **Apps → Incoming Webhooks**. With it set, every completed run (dry runs excluded) posts one message: a ✅ summary on success, or a ❌ summary plus the full `alert_email` body on failure — so you get a definite success/failure signal every time, not just on failure. Leave it out to disable Slack notifications; it's independent of and complementary to `alert_email` (a failure notifies through every channel that's configured).
+
 ### 4. Test it before trusting it
 
 ```bash

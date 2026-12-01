@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the pure logic in jira_worklog.py (no network/subprocess calls)."""
+import json
 import unittest
 import unittest.mock
 from datetime import datetime, timedelta, timezone
@@ -75,6 +76,35 @@ class LocalDate(unittest.TestCase):
         # returns an ISO date string.
         d = m.local_date(ts("2026-11-24T12:00:00"))
         self.assertRegex(d, r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ParseBeforeArg(unittest.TestCase):
+    def test_naive_timestamp_gets_local_tz(self):
+        dt = m.parse_before_arg("2026-11-24T09:00:00")
+        self.assertIsNotNone(dt.tzinfo)
+        self.assertEqual(dt.replace(tzinfo=None), datetime(2026, 11, 24, 9, 0, 0))
+
+    def test_aware_timestamp_keeps_its_offset(self):
+        dt = m.parse_before_arg("2026-11-24T09:00:00+02:00")
+        self.assertEqual(dt.utcoffset(), timedelta(hours=2))
+
+
+class SplitAtCutoff(unittest.TestCase):
+    def mkevent(self, t):
+        return {"ts": ts(t), "branch": "ZC-1-fix", "role": "user", "text": None}
+
+    def test_no_cutoff_keeps_everything_and_holds_back_nothing(self):
+        events = [self.mkevent("2026-11-24T09:00:00"), self.mkevent("2026-11-24T10:00:00")]
+        kept, held_back = m.split_at_cutoff(events, None)
+        self.assertEqual(kept, events)
+        self.assertEqual(held_back, [])
+
+    def test_splits_on_cutoff_boundary_inclusive(self):
+        events = [self.mkevent("2026-11-24T09:00:00"), self.mkevent("2026-11-24T10:00:00"),
+                   self.mkevent("2026-11-24T11:00:00")]
+        kept, held_back = m.split_at_cutoff(events, ts("2026-11-24T10:00:00"))
+        self.assertEqual([e["ts"] for e in kept], [ts("2026-11-24T09:00:00"), ts("2026-11-24T10:00:00")])
+        self.assertEqual([e["ts"] for e in held_back], [ts("2026-11-24T11:00:00")])
 
 
 class ProcessSession(unittest.TestCase):
@@ -231,6 +261,107 @@ class RedactSensitive(unittest.TestCase):
     def test_leaves_normal_text_alone(self):
         text = "Refactored the login handler to use app_user table."
         self.assertEqual(m.redact_sensitive(text), text)
+
+
+class ValidateCredentials(unittest.TestCase):
+    def test_valid_minimal_passes(self):
+        m.validate_credentials({"base_url": "https://x", "email": "a@b.com", "api_token": "t"})
+
+    def test_missing_required_key_exits(self):
+        with self.assertRaises(SystemExit):
+            m.validate_credentials({"email": "a@b.com", "api_token": "t"})
+
+    def test_valid_alert_email_passes(self):
+        m.validate_credentials({
+            "base_url": "https://x", "email": "a@b.com", "api_token": "t",
+            "alert_email": {"smtp_host": "smtp.x", "from_addr": "a@b.com", "to_addr": "c@d.com"},
+        })
+
+    def test_alert_email_not_dict_exits(self):
+        with self.assertRaises(SystemExit):
+            m.validate_credentials({
+                "base_url": "https://x", "email": "a@b.com", "api_token": "t",
+                "alert_email": "not-a-dict",
+            })
+
+    def test_alert_email_missing_subkey_exits(self):
+        with self.assertRaises(SystemExit):
+            m.validate_credentials({
+                "base_url": "https://x", "email": "a@b.com", "api_token": "t",
+                "alert_email": {"smtp_host": "smtp.x", "from_addr": "a@b.com"},
+            })
+
+
+class SendFailureAlert(unittest.TestCase):
+    def test_noop_without_alert_email_configured(self):
+        with unittest.mock.patch.object(m, "smtplib") as mock_smtplib:
+            m.send_failure_alert({}, "subject", "body")
+        mock_smtplib.SMTP.assert_not_called()
+
+    def test_sends_via_smtp_when_configured(self):
+        creds = {"alert_email": {
+            "smtp_host": "smtp.example.com", "smtp_port": 587,
+            "smtp_user": "me@example.com", "smtp_password": "secret",
+            "from_addr": "me@example.com", "to_addr": "me@example.com",
+        }}
+        mock_server = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(m, "smtplib") as mock_smtplib:
+            mock_smtplib.SMTP.return_value.__enter__.return_value = mock_server
+            m.send_failure_alert(creds, "subject", "body")
+        mock_smtplib.SMTP.assert_called_once_with("smtp.example.com", 587, timeout=30)
+        mock_server.starttls.assert_called_once()
+        mock_server.login.assert_called_once_with("me@example.com", "secret")
+        mock_server.send_message.assert_called_once()
+
+    def test_skips_login_without_smtp_user(self):
+        creds = {"alert_email": {"smtp_host": "smtp.example.com", "from_addr": "a@b.com", "to_addr": "c@d.com"}}
+        mock_server = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(m, "smtplib") as mock_smtplib:
+            mock_smtplib.SMTP.return_value.__enter__.return_value = mock_server
+            m.send_failure_alert(creds, "subject", "body")
+        mock_server.login.assert_not_called()
+
+    def test_smtp_failure_does_not_raise(self):
+        creds = {"alert_email": {"smtp_host": "x", "from_addr": "a@b.com", "to_addr": "c@d.com"}}
+        with unittest.mock.patch.object(m, "smtplib") as mock_smtplib:
+            mock_smtplib.SMTP.side_effect = OSError("boom")
+            m.send_failure_alert(creds, "subject", "body")  # must not raise
+
+
+class SendSlackNotification(unittest.TestCase):
+    def test_noop_without_webhook_configured(self):
+        with unittest.mock.patch.object(m.urllib.request, "urlopen") as mock_urlopen:
+            m.send_slack_notification({}, "hello")
+        mock_urlopen.assert_not_called()
+
+    def test_posts_json_payload_to_webhook(self):
+        creds = {"slack_webhook_url": "https://hooks.slack.com/services/x"}
+        with unittest.mock.patch.object(m.urllib.request, "urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = unittest.mock.MagicMock()
+            m.send_slack_notification(creds, "hello")
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://hooks.slack.com/services/x")
+        self.assertEqual(json.loads(req.data), {"text": "hello"})
+
+    def test_webhook_failure_does_not_raise(self):
+        creds = {"slack_webhook_url": "https://hooks.slack.com/services/x"}
+        with unittest.mock.patch.object(m.urllib.request, "urlopen", side_effect=OSError("boom")):
+            m.send_slack_notification(creds, "hello")  # must not raise
+
+
+class NotifyFailure(unittest.TestCase):
+    def test_fans_out_to_both_channels(self):
+        creds = {
+            "alert_email": {"smtp_host": "x", "from_addr": "a@b.com", "to_addr": "c@d.com"},
+            "slack_webhook_url": "https://hooks.slack.com/services/x",
+        }
+        with unittest.mock.patch.object(m, "send_failure_alert") as mock_email, \
+             unittest.mock.patch.object(m, "send_slack_notification") as mock_slack:
+            m.notify_failure(creds, "subject", "body")
+        mock_email.assert_called_once_with(creds, "subject", "body")
+        mock_slack.assert_called_once()
+        self.assertIn("subject", mock_slack.call_args[0][1])
+        self.assertIn("body", mock_slack.call_args[0][1])
 
 
 if __name__ == "__main__":

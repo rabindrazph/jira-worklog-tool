@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -780,6 +781,10 @@ def main(args: argparse.Namespace) -> int:
             f"(unmatched={unmatched} dupes_skipped={skipped_dupe} all_day_skipped={skipped_all_day} "
             f"declined_skipped={skipped_declined} overlap_dropped={overlap_dropped})"
         )
+        if not args.dry_run:
+            jw.send_slack_notification(
+                creds, ":white_check_mark: jira-calendar-worklog-tool: run completed, no new billable meeting activity",
+            )
         return 0
 
     # Deliberately not jw.aggregate()'d — each meeting stays its own entry
@@ -798,6 +803,7 @@ def main(args: argparse.Namespace) -> int:
     failed = 0
     dropped = 0
     blocked_events: set[str] = set()
+    failed_entries: list[str] = []
 
     for e in entries:
         if e["minutes"] <= 0:
@@ -832,6 +838,7 @@ def main(args: argparse.Namespace) -> int:
                     )
                 else:
                     failed += 1
+                    failed_entries.append(f"{e['ticket']} ({e['day']}, {seconds // 60}m)")
                     blocked_events.update(e["sessions"])
                     jw.log_ticket(
                         e["ticket"], f"day={e['day']} minutes={seconds // 60} status=failed source=calendar comment={comment!r}",
@@ -858,6 +865,22 @@ def main(args: argparse.Namespace) -> int:
         f"unmatched={unmatched} dupes_skipped={skipped_dupe} all_day_skipped={skipped_all_day} "
         f"declined_skipped={skipped_declined} overlap_dropped={overlap_dropped} overlap_shortened={overlap_shortened}"
     )
+
+    if not args.dry_run:
+        if failed:
+            jw.notify_failure(
+                creds,
+                subject=f"jira-calendar-worklog-tool: {failed} worklog submission(s) failed",
+                body="Failed to submit meeting worklog(s) for:\n" + "\n".join(failed_entries) +
+                     f"\n\nThey'll be retried automatically on the next run. "
+                     f"See logs/ under the tool directory for details.",
+            )
+        else:
+            jw.send_slack_notification(
+                creds, f":white_check_mark: jira-calendar-worklog-tool: run completed, "
+                       f"submitted={submitted} dropped={dropped}",
+            )
+
     return 0 if failed == 0 else 1
 
 
@@ -874,7 +897,21 @@ if __name__ == "__main__":
         jw.log("Another run is already in progress; exiting.")
         sys.exit(0)
     try:
-        exit_code = main(args)
+        try:
+            exit_code = main(args)
+        except SystemExit as e:
+            exit_code = e.code if isinstance(e.code, int) else 1
+            if exit_code != 0:
+                jw.alert_on_failure(
+                    "jira-calendar-worklog-tool: run aborted at startup",
+                    f"Exited with code {exit_code} before completing a run. "
+                    f"See today's log under {jw.LOG_DIR} for details.",
+                )
+        except Exception:
+            tb = traceback.format_exc()
+            jw.log(f"ERROR: unhandled exception:\n{tb}")
+            jw.alert_on_failure("jira-calendar-worklog-tool: run crashed", tb)
+            exit_code = 1
     finally:
         lock_fh.close()
     sys.exit(exit_code)

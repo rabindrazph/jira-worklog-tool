@@ -11,12 +11,15 @@ import json
 import os
 import re
 import shutil
+import smtplib
 import subprocess
 import sys
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
 
 SUMMARY_MODEL = "claude-sonnet-5"
@@ -129,6 +132,19 @@ def validate_credentials(creds: dict) -> None:
     if missing:
         log(f"ERROR: credentials.json missing required key(s): {', '.join(missing)}")
         sys.exit(1)
+    alert_cfg = creds.get("alert_email")
+    if alert_cfg is not None:
+        if not isinstance(alert_cfg, dict):
+            log("ERROR: credentials.json 'alert_email' must be an object")
+            sys.exit(1)
+        missing_alert = [k for k in ("smtp_host", "from_addr", "to_addr") if not alert_cfg.get(k)]
+        if missing_alert:
+            log(f"ERROR: credentials.json 'alert_email' missing required key(s): {', '.join(missing_alert)}")
+            sys.exit(1)
+    webhook = creds.get("slack_webhook_url")
+    if webhook is not None and not isinstance(webhook, str):
+        log("ERROR: credentials.json 'slack_webhook_url' must be a string")
+        sys.exit(1)
 
 
 def validate_config(cfg: dict) -> None:
@@ -166,6 +182,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--skip", action="store_true",
         help="Mark all pending activity as seen WITHOUT billing it (e.g. a session that wasn't real ticket work)",
+    )
+    parser.add_argument(
+        "--before", metavar="TIMESTAMP",
+        help="Only bill activity at or before this ISO-8601 timestamp (local time if no offset given); "
+             "any pending activity after it is marked seen but NOT billed, e.g. when the tail of a "
+             "session wasn't actually relevant to its ticket",
     )
     return parser.parse_args(argv)
 
@@ -347,10 +369,93 @@ def void_worklog(base_url: str, auth_header: str, ticket: str, worklog_id: str) 
         return False
 
 
+def send_failure_alert(creds: dict, subject: str, body: str) -> None:
+    """Best-effort email alert via credentials.json's optional 'alert_email'
+    block. A no-op if that block is absent (alerting is opt-in), and never
+    raises -- a broken alert channel must not mask the real failure's exit
+    code or crash on top of whatever already went wrong."""
+    cfg = creds.get("alert_email")
+    if not cfg:
+        return
+    try:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = cfg["from_addr"]
+        msg["To"] = cfg["to_addr"]
+        msg.set_content(body)
+        with smtplib.SMTP(cfg["smtp_host"], cfg.get("smtp_port", 587), timeout=30) as server:
+            if cfg.get("smtp_starttls", True):
+                server.starttls()
+            if cfg.get("smtp_user"):
+                server.login(cfg["smtp_user"], cfg.get("smtp_password", ""))
+            server.send_message(msg)
+        log(f"Sent failure-alert email to {cfg['to_addr']}: {subject}")
+    except Exception as e:
+        log(f"WARN: failed to send failure-alert email ({subject}): {e}")
+
+
+def send_slack_notification(creds: dict, text: str) -> None:
+    """Best-effort Slack message via credentials.json's optional
+    'slack_webhook_url'. A no-op if absent (opt-in, same as alert_email),
+    and never raises -- same reasoning as send_failure_alert."""
+    webhook_url = creds.get("slack_webhook_url")
+    if not webhook_url:
+        return
+    try:
+        body = json.dumps({"text": text}).encode()
+        req = urllib.request.Request(webhook_url, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=15):
+            pass
+        log("Sent Slack notification")
+    except Exception as e:
+        log(f"WARN: failed to send Slack notification: {e}")
+
+
+def notify_failure(creds: dict, subject: str, body: str) -> None:
+    """Fan out a failure notification to every configured channel (email,
+    Slack). Each underlying call is independently opt-in and best-effort."""
+    send_failure_alert(creds, subject, body)
+    send_slack_notification(creds, f":x: {subject}\n{body}")
+
+
+def alert_on_failure(subject: str, body: str) -> None:
+    """Same as notify_failure, but for the top-level crash/early-exit
+    handler in __main__, which runs before (or instead of) main() has loaded
+    credentials into a local variable -- reads credentials.json directly,
+    bypassing validate_credentials, since this path must work even when
+    credentials.json itself is what's broken."""
+    try:
+        if not CREDENTIALS_FILE.exists():
+            return
+        creds = json.loads(CREDENTIALS_FILE.read_text())
+    except Exception as e:
+        log(f"WARN: could not load credentials.json for failure alert: {e}")
+        return
+    notify_failure(creds, subject, body)
+
+
 def local_date(ts: datetime) -> str:
     """Calendar date in the local timezone, matching the day worklogs are
     actually posted to Jira under (submit_worklog uses local time too)."""
     return ts.astimezone().date().isoformat()
+
+
+def parse_before_arg(raw: str) -> datetime:
+    """Parse --before's timestamp. A value with no UTC offset is treated as
+    local wall-clock time (matching how a user would type "now")."""
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt
+
+
+def split_at_cutoff(events: list[dict], cutoff: datetime | None) -> tuple[list[dict], list[dict]]:
+    """Split events into (at-or-before cutoff, after cutoff). With no cutoff
+    everything stays in the first half and nothing is held back."""
+    if cutoff is None:
+        return events, []
+    return [e for e in events if e["ts"] <= cutoff], [e for e in events if e["ts"] > cutoff]
 
 
 def process_session(events: list[dict], logged_until: datetime | None,
@@ -636,6 +741,10 @@ def main(args: argparse.Namespace) -> int:
     if args.dry_run:
         log("DRY RUN: no worklogs will be submitted to Jira and no state will be saved")
 
+    cutoff = parse_before_arg(args.before) if args.before else None
+    if cutoff:
+        log(f"--before {cutoff.isoformat()}: activity after this is marked seen but not billed")
+
     all_intervals = []
     total_unmatched_minutes = 0.0
     session_states_touched: dict[str, datetime] = {}
@@ -675,15 +784,20 @@ def main(args: argparse.Namespace) -> int:
                 log(f"Bootstrapped {state_key} (no retroactive logging)")
                 continue
 
+            events_to_bill, held_back = split_at_cutoff(events, cutoff)
             intervals, new_logged_until, stats = process_session(
-                events, prev_logged, gap_cap, min_floor, known_keys, fallback_ticket,
+                events_to_bill, prev_logged, gap_cap, min_floor, known_keys, fallback_ticket,
             )
             vlog(f"{state_key}: {len(intervals)} interval(s), unmatched={stats['unmatched_minutes']:.1f}m")
             total_unmatched_minutes += stats["unmatched_minutes"]
             for iv in intervals:
                 iv["session_key"] = state_key
             all_intervals.extend(intervals)
-            if new_logged_until:
+            held_back_new = [e for e in held_back if prev_logged is None or e["ts"] > prev_logged]
+            if held_back_new:
+                session_states_touched[state_key] = held_back_new[-1]["ts"]
+                log(f"{state_key}: {len(held_back_new)} event(s) after --before cutoff marked seen, not billed")
+            elif new_logged_until:
                 session_states_touched[state_key] = new_logged_until
 
         if not project_live:
@@ -696,6 +810,10 @@ def main(args: argparse.Namespace) -> int:
             for key, ts in session_states_touched.items():
                 state["sessions"][key] = ts.isoformat()
             save_state(state)
+            send_slack_notification(
+                creds, f":white_check_mark: jira-worklog-tool: run completed, no new billable activity "
+                       f"(unmatched={total_unmatched_minutes:.0f}m)",
+            )
         return 0
 
     agg = aggregate(all_intervals)
@@ -720,6 +838,7 @@ def main(args: argparse.Namespace) -> int:
     failed = 0
     dropped = 0
     blocked_sessions: set[str] = set()
+    failed_entries: list[str] = []
     for e in entries:
         source = "fallback" if e.get("via_fallback") else "branch"
         if e["minutes"] <= 0:
@@ -750,6 +869,7 @@ def main(args: argparse.Namespace) -> int:
                 state["daily_submitted_minutes"][e["day"]] = state["daily_submitted_minutes"].get(e["day"], 0.0) + seconds / 60
             else:
                 failed += 1
+                failed_entries.append(f"{e['ticket']} ({e['day']}, {seconds // 60}m)")
                 blocked_sessions.update(e["sessions"])
                 log_ticket(e["ticket"], f"day={e['day']} minutes={seconds // 60} status=failed source={source} comment={comment!r}")
             for sk in e["sessions"]:
@@ -768,6 +888,21 @@ def main(args: argparse.Namespace) -> int:
 
     log(f"Done. submitted={submitted} failed={failed} dropped={dropped} unmatched_minutes={total_unmatched_minutes:.0f}")
 
+    if not args.dry_run:
+        if failed:
+            notify_failure(
+                creds,
+                subject=f"jira-worklog-tool: {failed} worklog submission(s) failed",
+                body="Failed to submit worklog(s) for:\n" + "\n".join(failed_entries) +
+                     f"\n\nThey'll be retried automatically on the next run. "
+                     f"See logs/ under the tool directory for details.",
+            )
+        else:
+            send_slack_notification(
+                creds, f":white_check_mark: jira-worklog-tool: run completed, "
+                       f"submitted={submitted} dropped={dropped} unmatched_minutes={total_unmatched_minutes:.0f}",
+            )
+
     return 0 if failed == 0 else 1
 
 
@@ -780,7 +915,21 @@ if __name__ == "__main__":
         log("Another run is already in progress; exiting.")
         sys.exit(0)
     try:
-        exit_code = main(args)
+        try:
+            exit_code = main(args)
+        except SystemExit as e:
+            exit_code = e.code if isinstance(e.code, int) else 1
+            if exit_code != 0:
+                alert_on_failure(
+                    "jira-worklog-tool: run aborted at startup",
+                    f"Exited with code {exit_code} before completing a run. "
+                    f"See today's log under {LOG_DIR} for details.",
+                )
+        except Exception:
+            tb = traceback.format_exc()
+            log(f"ERROR: unhandled exception:\n{tb}")
+            alert_on_failure("jira-worklog-tool: run crashed", tb)
+            exit_code = 1
     finally:
         lock_fh.close()
     sys.exit(exit_code)
