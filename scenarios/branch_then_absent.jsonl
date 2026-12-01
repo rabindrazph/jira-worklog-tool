@@ -1,0 +1,4 @@
+{"timestamp": "2026-11-30T11:00:00.000Z", "gitBranch": "feature/ZC-123-fix-login", "type": "user", "message": {"role": "user", "content": "Keep going on ZC-123"}}
+{"timestamp": "2026-11-30T11:05:00.000Z", "gitBranch": "feature/ZC-123-fix-login", "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Updated the redirect handler and added a test."}]}}
+{"timestamp": "2026-11-30T11:10:00.000Z", "type": "user", "message": {"role": "user", "content": "Switched to main to check something unrelated"}}
+{"timestamp": "2026-11-30T11:15:00.000Z", "type": "user", "message": {"role": "user", "content": "Ok back to it, still no branch checked out"}}

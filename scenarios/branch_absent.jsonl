@@ -1,0 +1,3 @@
+{"timestamp": "2026-11-30T10:00:00.000Z", "gitBranch": "main", "type": "user", "message": {"role": "user", "content": "Quick look at the staging deploy failure"}}
+{"timestamp": "2026-11-30T10:05:00.000Z", "gitBranch": "main", "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "The staging deploy is failing because the migration step times out."}]}}
+{"timestamp": "2026-11-30T10:10:00.000Z", "gitBranch": "main", "type": "user", "message": {"role": "user", "content": "Bump the migration timeout and retry"}}
