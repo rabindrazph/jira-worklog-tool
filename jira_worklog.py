@@ -49,6 +49,7 @@ ROUND_TO_MINUTES = 5
 MAX_PROMPT_CHARS = 140
 PROJECT_KEYS_CACHE_TTL = timedelta(hours=24)
 DAILY_TOTALS_RETENTION_DAYS = 14
+LOG_RETENTION_DAYS = 10
 FALLBACK_STATUSES = ("In Progress", "To Do")
 
 REDACTION_PATTERNS = [
@@ -92,6 +93,48 @@ def log_ticket(ticket: str, msg: str) -> None:
             f.write(f"[{ts}] {msg}\n")
     except OSError as e:
         log(f"WARN: could not write ticket log for {ticket}: {e}")
+
+
+def prune_old_logs(retention_days: int = LOG_RETENTION_DAYS) -> None:
+    """Delete dated run logs and trim per-ticket activity.log lines older
+    than retention_days, so logs/ doesn't grow unbounded. Never called under
+    --dry-run, matching the "no side effects on preview" invariant."""
+    if not LOG_DIR.is_dir():
+        return
+    cutoff_date = (datetime.now() - timedelta(days=retention_days)).date()
+
+    for path in LOG_DIR.glob("*.log"):
+        try:
+            file_date = datetime.strptime(path.stem, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if file_date < cutoff_date:
+            try:
+                path.unlink()
+            except OSError as e:
+                log(f"WARN: could not delete old log {path}: {e}")
+
+    line_ts_re = re.compile(r'^\[(\d{4}-\d{2}-\d{2})T')
+    for ticket_dir in LOG_DIR.iterdir():
+        if not ticket_dir.is_dir():
+            continue
+        activity_log = ticket_dir / "activity.log"
+        if not activity_log.exists():
+            continue
+        try:
+            lines = activity_log.read_text().splitlines(keepends=True)
+            kept = []
+            for line in lines:
+                m = line_ts_re.match(line)
+                if m and datetime.strptime(m.group(1), "%Y-%m-%d").date() < cutoff_date:
+                    continue
+                kept.append(line)
+            if len(kept) != len(lines):
+                tmp = activity_log.with_suffix(".tmp")
+                tmp.write_text("".join(kept))
+                tmp.replace(activity_log)
+        except OSError as e:
+            log(f"WARN: could not prune activity log for {ticket_dir.name}: {e}")
 
 
 def load_json(path: Path, required: bool = True, default=None):
@@ -835,6 +878,7 @@ def main(args: argparse.Namespace) -> int:
         save_state(state)
 
     submitted = 0
+    submitted_minutes = 0
     failed = 0
     dropped = 0
     blocked_sessions: set[str] = set()
@@ -856,10 +900,12 @@ def main(args: argparse.Namespace) -> int:
                 tag = " [fallback]" if e.get("via_fallback") else ""
                 log(f"[DRY RUN] Would log {seconds // 60}m on {e['ticket']} ({e['day']}){tag}: {comment}")
                 submitted += 1
+                submitted_minutes += seconds // 60
                 continue
             worklog_id = submit_worklog(base_url, auth_header, e["ticket"], e["started"], seconds, comment)
             if worklog_id:
                 submitted += 1
+                submitted_minutes += seconds // 60
                 log(f"Logged {seconds // 60}m on {e['ticket']} ({e['day']}) [worklog {worklog_id}]")
                 log_ticket(
                     e["ticket"],
@@ -886,7 +932,8 @@ def main(args: argparse.Namespace) -> int:
                 state["sessions"][sk] = session_states_touched[sk].isoformat()
         save_state(state)
 
-    log(f"Done. submitted={submitted} failed={failed} dropped={dropped} unmatched_minutes={total_unmatched_minutes:.0f}")
+    log(f"Done. submitted={submitted} submitted_minutes={submitted_minutes} failed={failed} dropped={dropped} "
+        f"unmatched_minutes={total_unmatched_minutes:.0f}")
 
     if not args.dry_run:
         if failed:
@@ -900,7 +947,8 @@ def main(args: argparse.Namespace) -> int:
         else:
             send_slack_notification(
                 creds, f":white_check_mark: jira-worklog-tool: run completed, "
-                       f"submitted={submitted} dropped={dropped} unmatched_minutes={total_unmatched_minutes:.0f}",
+                       f"submitted={submitted} ({submitted_minutes}m) dropped={dropped} "
+                       f"unmatched_minutes={total_unmatched_minutes:.0f}",
             )
 
     return 0 if failed == 0 else 1
@@ -930,6 +978,8 @@ if __name__ == "__main__":
             log(f"ERROR: unhandled exception:\n{tb}")
             alert_on_failure("jira-worklog-tool: run crashed", tb)
             exit_code = 1
+        if not args.dry_run:
+            prune_old_logs()
     finally:
         lock_fh.close()
     sys.exit(exit_code)
